@@ -1,0 +1,528 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: mkdir -p www && cp index.html www/index.html
+      - run: npm install
+      - run: npx cap add android
+      - name: Add storage, background play and permissions
+        run: |
+          D=android/app/src/main/java/com/razz/gallery
+          cat > $D/MainActivity.java <<'EOF'
+          package com.razz.gallery;
+
+          import android.os.Bundle;
+          import android.webkit.WebView;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            public static boolean keepAlive = false;
+
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(MediaScanPlugin.class);
+              super.onCreate(savedInstanceState);
+            }
+
+            private void keepWebViewAlive() {
+              if (keepAlive && getBridge() != null) {
+                WebView w = getBridge().getWebView();
+                if (w != null) {
+                  w.onResume();
+                  w.resumeTimers();
+                }
+              }
+            }
+
+            @Override
+            public void onPause() {
+              super.onPause();
+              keepWebViewAlive();
+            }
+
+            @Override
+            public void onStop() {
+              super.onStop();
+              keepWebViewAlive();
+            }
+          }
+          EOF
+          cat > $D/MediaScanPlugin.java <<'EOF'
+          package com.razz.gallery;
+
+          import android.Manifest;
+          import android.content.ContentResolver;
+          import android.content.ContentUris;
+          import android.database.Cursor;
+          import android.graphics.Bitmap;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.util.Size;
+          import android.content.Intent;
+          import android.content.Context;
+          import android.content.IntentFilter;
+          import android.os.BatteryManager;
+          import android.media.AudioManager;
+          import android.provider.Settings;
+          import android.view.WindowManager;
+          import android.content.pm.ActivityInfo;
+          import android.view.Window;
+          import androidx.core.content.ContextCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.PermissionState;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import com.getcapacitor.annotation.Permission;
+          import com.getcapacitor.annotation.PermissionCallback;
+          import java.io.ByteArrayOutputStream;
+
+          @CapacitorPlugin(
+            name = "MediaScan",
+            permissions = {
+              @Permission(alias = "media33", strings = {
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO
+              }),
+              @Permission(alias = "storage", strings = { Manifest.permission.READ_EXTERNAL_STORAGE }),
+              @Permission(alias = "notif", strings = { Manifest.permission.POST_NOTIFICATIONS })
+            }
+          )
+          public class MediaScanPlugin extends Plugin {
+
+            static MediaScanPlugin inst;
+
+            @Override
+            public void load() {
+              inst = this;
+            }
+
+            static void emit(String action) {
+              if (inst != null) {
+                JSObject o = new JSObject();
+                o.put("action", action);
+                inst.notifyListeners("bgAction", o);
+              }
+            }
+
+            @PluginMethod
+            public void requestNotify(PluginCall call) {
+              if (Build.VERSION.SDK_INT >= 33 && getPermissionState("notif") != PermissionState.GRANTED) {
+                requestPermissionForAlias("notif", call, "notifCb");
+              } else {
+                call.resolve();
+              }
+            }
+
+            @PermissionCallback
+            private void notifCb(PluginCall call) {
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void startBackground(PluginCall call) {
+              String title = call.getString("title", "RAZZ");
+              boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", true));
+              MainActivity.keepAlive = true;
+              try {
+                if (PlaybackService.instance != null) {
+                  PlaybackService.instance.update(title, playing);
+                } else {
+                  Intent i = new Intent(getContext(), PlaybackService.class);
+                  i.putExtra("title", title);
+                  i.putExtra("playing", playing);
+                  ContextCompat.startForegroundService(getContext(), i);
+                }
+              } catch (Exception e) {
+                // could not start background playback service
+              }
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void stopBackground(PluginCall call) {
+              MainActivity.keepAlive = false;
+              try {
+                getContext().stopService(new Intent(getContext(), PlaybackService.class));
+              } catch (Exception e) {
+                // ignore
+              }
+              call.resolve();
+            }
+
+            private String alias() {
+              return Build.VERSION.SDK_INT >= 33 ? "media33" : "storage";
+            }
+
+            private boolean granted() {
+              return getPermissionState(alias()) == PermissionState.GRANTED;
+            }
+
+            private void resolveAccess(PluginCall call) {
+              JSObject r = new JSObject();
+              r.put("granted", granted());
+              call.resolve(r);
+            }
+
+            @PluginMethod
+            public void checkAccess(PluginCall call) {
+              resolveAccess(call);
+            }
+
+            @PluginMethod
+            public void requestAccess(PluginCall call) {
+              if (granted()) {
+                resolveAccess(call);
+              } else {
+                requestPermissionForAlias(alias(), call, "accessCb");
+              }
+            }
+
+            @PermissionCallback
+            private void accessCb(PluginCall call) {
+              resolveAccess(call);
+            }
+
+            @PluginMethod
+            public void scan(PluginCall call) {
+              if (!granted()) {
+                call.reject("no access");
+                return;
+              }
+              JSArray out = new JSArray();
+              try {
+                query(out, "image", MediaStore.Images.Media.EXTERNAL_CONTENT_URI);
+                query(out, "video", MediaStore.Video.Media.EXTERNAL_CONTENT_URI);
+              } catch (Exception e) {
+                call.reject(String.valueOf(e.getMessage()));
+                return;
+              }
+              JSObject r = new JSObject();
+              r.put("items", out);
+              call.resolve(r);
+            }
+
+            private void query(JSArray out, String kind, Uri uri) {
+              ContentResolver cr = getContext().getContentResolver();
+              String[] proj;
+              if (kind.equals("image")) {
+                proj = new String[] { "_id", "_display_name", "_size", "date_added", "mime_type", "_data", "width", "height" };
+              } else if (kind.equals("video")) {
+                proj = new String[] { "_id", "_display_name", "_size", "date_added", "mime_type", "_data", "width", "height", "duration" };
+              } else {
+                proj = new String[] { "_id", "_display_name", "_size", "date_added", "mime_type", "_data", "duration" };
+              }
+              String sel = kind.equals("audio") ? "is_ringtone=0 AND is_notification=0 AND is_alarm=0" : null;
+              Cursor c = cr.query(uri, proj, sel, null, "date_added DESC");
+              if (c == null) return;
+              try {
+                int iId = c.getColumnIndex("_id");
+                int iName = c.getColumnIndex("_display_name");
+                int iSize = c.getColumnIndex("_size");
+                int iAdded = c.getColumnIndex("date_added");
+                int iMime = c.getColumnIndex("mime_type");
+                int iData = c.getColumnIndex("_data");
+                int iW = c.getColumnIndex("width");
+                int iH = c.getColumnIndex("height");
+                int iDur = c.getColumnIndex("duration");
+                while (c.moveToNext()) {
+                  String path = iData >= 0 ? c.getString(iData) : null;
+                  if (path == null || path.isEmpty()) continue;
+                  JSObject o = new JSObject();
+                  o.put("kind", kind);
+                  o.put("id", c.getLong(iId));
+                  o.put("name", iName >= 0 ? c.getString(iName) : "");
+                  o.put("size", iSize >= 0 ? c.getLong(iSize) : 0L);
+                  o.put("added", iAdded >= 0 ? c.getLong(iAdded) * 1000L : 0L);
+                  o.put("mime", iMime >= 0 ? c.getString(iMime) : "");
+                  o.put("path", path);
+                  o.put("w", iW >= 0 ? c.getInt(iW) : 0);
+                  o.put("h", iH >= 0 ? c.getInt(iH) : 0);
+                  o.put("dur", iDur >= 0 ? c.getLong(iDur) / 1000.0 : 0.0);
+                  out.put(o);
+                }
+              } finally {
+                c.close();
+              }
+            }
+
+            @PluginMethod
+            public void thumb(PluginCall call) {
+              JSObject r = new JSObject();
+              r.put("data", "");
+              if (!granted()) {
+                call.resolve(r);
+                return;
+              }
+              String kind = call.getString("kind", "image");
+              long id = call.getData().optLong("id");
+              try {
+                ContentResolver cr = getContext().getContentResolver();
+                Bitmap b = null;
+                if (Build.VERSION.SDK_INT >= 29) {
+                  Uri base = kind.equals("video") ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    : kind.equals("audio") ? MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                    : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                  b = cr.loadThumbnail(ContentUris.withAppendedId(base, id), new Size(320, 320), null);
+                } else if (kind.equals("video")) {
+                  b = MediaStore.Video.Thumbnails.getThumbnail(cr, id, MediaStore.Video.Thumbnails.MINI_KIND, null);
+                } else if (kind.equals("image")) {
+                  b = MediaStore.Images.Thumbnails.getThumbnail(cr, id, MediaStore.Images.Thumbnails.MINI_KIND, null);
+                }
+                if (b != null) {
+                  ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                  b.compress(Bitmap.CompressFormat.JPEG, 78, bo);
+                  r.put("data", "data:image/jpeg;base64," + Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP));
+                }
+              } catch (Exception e) {
+                // no thumbnail available
+              }
+              call.resolve(r);
+            }
+
+            @PluginMethod
+            public void setOrientation(PluginCall call) {
+              final String mode = call.getString("mode", "normal");
+              getActivity().runOnUiThread(() -> {
+                int o = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+                if (mode.equals("auto")) o = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
+                else if (mode.equals("landscape")) o = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+                else if (mode.equals("portrait")) o = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+                getActivity().setRequestedOrientation(o);
+              });
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void setImmersive(PluginCall call) {
+              final boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+              getActivity().runOnUiThread(() -> {
+                Window w = getActivity().getWindow();
+                WindowInsetsControllerCompat c = WindowCompat.getInsetsController(w, w.getDecorView());
+                if (on) {
+                  c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                  c.hide(WindowInsetsCompat.Type.systemBars());
+                } else {
+                  c.show(WindowInsetsCompat.Type.systemBars());
+                }
+              });
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void getBrightness(PluginCall call) {
+              float b = getActivity().getWindow().getAttributes().screenBrightness;
+              if (b < 0) {
+                try {
+                  b = Settings.System.getInt(getContext().getContentResolver(), Settings.System.SCREEN_BRIGHTNESS) / 255f;
+                } catch (Exception e) {
+                  b = 0.5f;
+                }
+              }
+              JSObject r = new JSObject();
+              r.put("value", (double) b);
+              call.resolve(r);
+            }
+
+            @PluginMethod
+            public void setBrightness(PluginCall call) {
+              final double v = call.getDouble("value", -1.0);
+              getActivity().runOnUiThread(() -> {
+                WindowManager.LayoutParams lp = getActivity().getWindow().getAttributes();
+                lp.screenBrightness = v < 0 ? WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE : (float) Math.max(0.02, Math.min(1.0, v));
+                getActivity().getWindow().setAttributes(lp);
+              });
+              call.resolve();
+            }
+
+            @PluginMethod
+            public void getBattery(PluginCall call) {
+              Intent i = getContext().registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+              JSObject r = new JSObject();
+              if (i != null) {
+                int lvl = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int sc = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                int st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                r.put("level", sc > 0 && lvl >= 0 ? (double) lvl / sc : 0.0);
+                r.put("charging", st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL);
+              }
+              call.resolve(r);
+            }
+
+            @PluginMethod
+            public void getVolume(PluginCall call) {
+              AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+              int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+              int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+              JSObject r = new JSObject();
+              r.put("value", max > 0 ? (double) cur / max : 0.0);
+              call.resolve(r);
+            }
+
+            @PluginMethod
+            public void setVolume(PluginCall call) {
+              double v = call.getDouble("value", 0.5);
+              AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+              int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+              am.setStreamVolume(AudioManager.STREAM_MUSIC, (int) Math.round(Math.max(0.0, Math.min(1.0, v)) * max), 0);
+              call.resolve();
+            }
+          }
+          EOF
+          cat > $D/PlaybackService.java <<'EOF'
+          package com.razz.gallery;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          public class PlaybackService extends Service {
+            static PlaybackService instance;
+            static final String CH = "razz_play";
+            static final String A_TOGGLE = "com.razz.gallery.TOGGLE";
+            static final String A_STOP = "com.razz.gallery.STOP";
+            private boolean started = false;
+            private PowerManager.WakeLock wl;
+
+            @Override
+            public IBinder onBind(Intent intent) {
+              return null;
+            }
+
+            @Override
+            public void onCreate() {
+              super.onCreate();
+              instance = this;
+            }
+
+            @Override
+            public void onDestroy() {
+              instance = null;
+              if (wl != null && wl.isHeld()) wl.release();
+              super.onDestroy();
+            }
+
+            @Override
+            public int onStartCommand(Intent in, int flags, int startId) {
+              String act = in == null ? null : in.getAction();
+              if (A_STOP.equals(act)) {
+                MainActivity.keepAlive = false;
+                MediaScanPlugin.emit("stop");
+                stopForeground(true);
+                stopSelf();
+                return START_NOT_STICKY;
+              }
+              if (A_TOGGLE.equals(act)) {
+                MediaScanPlugin.emit("toggle");
+                return START_NOT_STICKY;
+              }
+              String title = in == null ? "RAZZ" : in.getStringExtra("title");
+              boolean playing = in == null || in.getBooleanExtra("playing", true);
+              update(title == null ? "RAZZ" : title, playing);
+              return START_NOT_STICKY;
+            }
+
+            void update(String title, boolean playing) {
+              NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+              if (Build.VERSION.SDK_INT >= 26) {
+                nm.createNotificationChannel(new NotificationChannel(CH, "RAZZ playback", NotificationManager.IMPORTANCE_LOW));
+              }
+              Intent open = new Intent(this, MainActivity.class);
+              open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+              PendingIntent pOpen = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              PendingIntent pToggle = PendingIntent.getService(this, 1, new Intent(this, PlaybackService.class).setAction(A_TOGGLE), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              PendingIntent pStop = PendingIntent.getService(this, 2, new Intent(this, PlaybackService.class).setAction(A_STOP), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CH) : new Notification.Builder(this);
+              b.setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentTitle(title)
+                .setContentText(playing ? "Playing" : "Paused")
+                .setContentIntent(pOpen)
+                .setOngoing(true)
+                .addAction(playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play, playing ? "Pause" : "Play", pToggle)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Close", pStop);
+              Notification n = b.build();
+              if (!started) {
+                started = true;
+                try {
+                  PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                  wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "razz:play");
+                  wl.acquire();
+                } catch (Exception e) {
+                  // no wake lock
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } else {
+                  startForeground(1, n);
+                }
+              } else {
+                nm.notify(1, n);
+              }
+            }
+          }
+          EOF
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#</application>#        <service android:name=".PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />\n    </application>#' $M
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />\n    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n</manifest>#' $M
+          cat $M
+      - name: App icon (cursive R)
+        run: |
+          pip install cairosvg > /dev/null
+          sudo apt-get install -y libcairo2 > /dev/null
+          cat > icon.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><defs><linearGradient id="bgG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#19B9A0"/><stop offset=".55" stop-color="#0B6F69"/><stop offset="1" stop-color="#072F3D"/></linearGradient><linearGradient id="sunG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFD166"/><stop offset="1" stop-color="#F59E0B"/></linearGradient><radialGradient id="glow" cx=".3" cy=".2" r=".8"><stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs><rect width="1024" height="1024" rx="230" fill="url(#bgG)"/><rect width="1024" height="1024" rx="230" fill="url(#glow)"/><circle cx="722" cy="300" r="135" fill="url(#sunG)"/><g transform="translate(10,14) translate(265.18,757.24) scale(0.72533,-0.72533)"><path d="M505 -121Q481 -121 450 -95Q419 -69 385.5 -27Q352 15 319.5 65.5Q287 116 258 167Q229 218 209 259Q182 167 157.5 77.5Q133 -12 111 -88Q82 -88 56.5 -72Q31 -56 31 -30Q31 -19 36 -4Q41 11 45 25Q74 112 97 180.5Q120 249 140.5 306.5Q161 364 182.5 420.5Q204 477 230 539Q256 601 290 679Q251 671 221.5 658Q192 645 173.5 635Q155 625 148 625Q143 625 133 631.5Q123 638 115.5 647.5Q108 657 108 664Q136 675 173.5 688Q211 701 256 710.5Q301 720 349 720Q394 720 442 709.5Q490 699 531 676Q572 653 597 616Q622 579 622 527Q622 480 601 445.5Q580 411 545 387Q510 363 468 348Q426 333 383 324.5Q340 316 303.5 313Q267 310 243 309Q275 258 306 210Q337 162 372.5 114.5Q408 67 455 19.5Q502 -28 566 -77Q562 -97 541.5 -109Q521 -121 505 -121ZM232 339Q288 343 342.5 357Q397 371 441.5 396Q486 421 512.5 458.5Q539 496 539 547Q539 599 513 628.5Q487 658 446 671Q405 684 360 685Q326 618 294 527.5Q262 437 232 339Z" fill="#000" opacity=".28"/></g><g transform="translate(265.18,757.24) scale(0.72533,-0.72533)"><path d="M505 -121Q481 -121 450 -95Q419 -69 385.5 -27Q352 15 319.5 65.5Q287 116 258 167Q229 218 209 259Q182 167 157.5 77.5Q133 -12 111 -88Q82 -88 56.5 -72Q31 -56 31 -30Q31 -19 36 -4Q41 11 45 25Q74 112 97 180.5Q120 249 140.5 306.5Q161 364 182.5 420.5Q204 477 230 539Q256 601 290 679Q251 671 221.5 658Q192 645 173.5 635Q155 625 148 625Q143 625 133 631.5Q123 638 115.5 647.5Q108 657 108 664Q136 675 173.5 688Q211 701 256 710.5Q301 720 349 720Q394 720 442 709.5Q490 699 531 676Q572 653 597 616Q622 579 622 527Q622 480 601 445.5Q580 411 545 387Q510 363 468 348Q426 333 383 324.5Q340 316 303.5 313Q267 310 243 309Q275 258 306 210Q337 162 372.5 114.5Q408 67 455 19.5Q502 -28 566 -77Q562 -97 541.5 -109Q521 -121 505 -121ZM232 339Q288 343 342.5 357Q397 371 441.5 396Q486 421 512.5 458.5Q539 496 539 547Q539 599 513 628.5Q487 658 446 671Q405 684 360 685Q326 618 294 527.5Q262 437 232 339Z" fill="#fff"/></g></svg>
+          EOF
+          cat > icon-fg.svg <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><defs><linearGradient id="bgG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#19B9A0"/><stop offset=".55" stop-color="#0B6F69"/><stop offset="1" stop-color="#072F3D"/></linearGradient><linearGradient id="sunG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFD166"/><stop offset="1" stop-color="#F59E0B"/></linearGradient><radialGradient id="glow" cx=".3" cy=".2" r=".8"><stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs><circle cx="640" cy="372" r="82" fill="url(#sunG)"/><g transform="translate(7,10) translate(333.18,690.69) scale(0.52319,-0.52319)"><path d="M505 -121Q481 -121 450 -95Q419 -69 385.5 -27Q352 15 319.5 65.5Q287 116 258 167Q229 218 209 259Q182 167 157.5 77.5Q133 -12 111 -88Q82 -88 56.5 -72Q31 -56 31 -30Q31 -19 36 -4Q41 11 45 25Q74 112 97 180.5Q120 249 140.5 306.5Q161 364 182.5 420.5Q204 477 230 539Q256 601 290 679Q251 671 221.5 658Q192 645 173.5 635Q155 625 148 625Q143 625 133 631.5Q123 638 115.5 647.5Q108 657 108 664Q136 675 173.5 688Q211 701 256 710.5Q301 720 349 720Q394 720 442 709.5Q490 699 531 676Q572 653 597 616Q622 579 622 527Q622 480 601 445.5Q580 411 545 387Q510 363 468 348Q426 333 383 324.5Q340 316 303.5 313Q267 310 243 309Q275 258 306 210Q337 162 372.5 114.5Q408 67 455 19.5Q502 -28 566 -77Q562 -97 541.5 -109Q521 -121 505 -121ZM232 339Q288 343 342.5 357Q397 371 441.5 396Q486 421 512.5 458.5Q539 496 539 547Q539 599 513 628.5Q487 658 446 671Q405 684 360 685Q326 618 294 527.5Q262 437 232 339Z" fill="#000" opacity=".28"/></g><g transform="translate(333.18,690.69) scale(0.52319,-0.52319)"><path d="M505 -121Q481 -121 450 -95Q419 -69 385.5 -27Q352 15 319.5 65.5Q287 116 258 167Q229 218 209 259Q182 167 157.5 77.5Q133 -12 111 -88Q82 -88 56.5 -72Q31 -56 31 -30Q31 -19 36 -4Q41 11 45 25Q74 112 97 180.5Q120 249 140.5 306.5Q161 364 182.5 420.5Q204 477 230 539Q256 601 290 679Q251 671 221.5 658Q192 645 173.5 635Q155 625 148 625Q143 625 133 631.5Q123 638 115.5 647.5Q108 657 108 664Q136 675 173.5 688Q211 701 256 710.5Q301 720 349 720Q394 720 442 709.5Q490 699 531 676Q572 653 597 616Q622 579 622 527Q622 480 601 445.5Q580 411 545 387Q510 363 468 348Q426 333 383 324.5Q340 316 303.5 313Q267 310 243 309Q275 258 306 210Q337 162 372.5 114.5Q408 67 455 19.5Q502 -28 566 -77Q562 -97 541.5 -109Q521 -121 505 -121ZM232 339Q288 343 342.5 357Q397 371 441.5 396Q486 421 512.5 458.5Q539 496 539 547Q539 599 513 628.5Q487 658 446 671Q405 684 360 685Q326 618 294 527.5Q262 437 232 339Z" fill="#fff"/></g></svg>
+          EOF
+          cat > mkicons.py <<'EOF'
+          import cairosvg
+          R = "android/app/src/main/res"
+          sizes = {"mdpi": (48, 108), "hdpi": (72, 162), "xhdpi": (96, 216), "xxhdpi": (144, 324), "xxxhdpi": (192, 432)}
+          for dens, (l, f) in sizes.items():
+              for name in ("ic_launcher", "ic_launcher_round"):
+                  cairosvg.svg2png(url="icon.svg", write_to=R + "/mipmap-" + dens + "/" + name + ".png", output_width=l, output_height=l)
+              cairosvg.svg2png(url="icon-fg.svg", write_to=R + "/mipmap-" + dens + "/razz_fg.png", output_width=f, output_height=f)
+          EOF
+          python3 mkicons.py
+          mkdir -p android/app/src/main/res/mipmap-anydpi-v26 android/app/src/main/res/values
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<resources><color name="razz_bg">#0B6F69</color></resources>\n' > android/app/src/main/res/values/razz_colors.xml
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n  <background android:drawable="@color/razz_bg"/>\n  <foreground android:drawable="@mipmap/razz_fg"/>\n</adaptive-icon>\n' > android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          cp android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+      - run: npx cap sync android
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RAZZ-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
