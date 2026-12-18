@@ -1,0 +1,8 @@
+{
+  "appId": "com.razz.gallery",
+  "appName": "RAZZ",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false
+  }
+}
